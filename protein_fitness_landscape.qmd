@@ -1,0 +1,368 @@
+---
+title: "Protein Fitness Landscape Visualization"
+format:
+  html:
+    code-fold: false
+    toc: true
+    toc-depth: 2
+    embed-resources: true
+jupyter: python3
+---
+
+# Protein Fitness Landscape Visualization
+
+Create interactive 3D visualizations of protein fitness landscapes using:
+- **ESM-2** protein language model embeddings (650M parameter model)
+- **PCA** dimensionality reduction to 2D/3D
+- **Plotly** interactive plots
+
+## Parameters
+
+```{python}
+# ==============================================================================
+# USER CONFIGURATION - Modify these settings
+# ==============================================================================
+
+# Input CSV file (must contain 'mutated_sequence' and 'DMS_score' columns)
+CSV_FILE_PATH = "./DMS_ProteinGym_substitutions/PIN1_HUMAN_Tsuboyama_2023_1I6C.csv"
+
+# Fitness normalization
+NORMALIZE_FITNESS = True   # If True, shift fitness so minimum = 0
+
+# Surface plot interpolation settings
+GRID_RESOLUTION = 50       # Grid size for surface plot (higher = smoother but slower)
+RBF_SMOOTH = 0.1          # RBF smoothing parameter (higher = smoother)
+UNIFORM_FILTER_SIZE = 2   # Additional smoothing filter size
+
+# Color schemes (change these for different color palettes)
+# Options: 'Viridis', 'Plasma', 'Inferno', 'Turbo', 'Portland', 'Jet', etc.
+COLOR_SCATTER = 'Viridis'       # 3D scatter plot colors
+COLOR_SURFACE = 'Plasma'        # 3D surface plot colors (purple-blue-orange)
+COLOR_CONTOUR = 'Plasma'        # 2D contour plot colors
+```
+
+## Setup and Imports
+
+```{python}
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+from sklearn.decomposition import PCA
+from scipy.interpolate import Rbf
+from scipy.spatial import ConvexHull
+from scipy.ndimage import uniform_filter
+import torch
+from tqdm import tqdm
+import warnings
+warnings.filterwarnings('ignore')
+
+# Configure device (Apple Silicon MPS, CUDA, or CPU)
+if torch.backends.mps.is_available():
+    device = torch.device('mps')
+elif torch.cuda.is_available():
+    device = torch.device('cuda')
+else:
+    device = torch.device('cpu')
+
+print(f"✓ Using device: {device}")
+```
+
+## Load Data
+
+```{python}
+# Load CSV and validate
+df = pd.read_csv(CSV_FILE_PATH)
+
+required_cols = ['mutated_sequence', 'DMS_score']
+missing_cols = [col for col in required_cols if col not in df.columns]
+if missing_cols:
+    raise ValueError(f"Missing required columns: {missing_cols}")
+
+print(f"✓ Loaded {len(df)} variants")
+print(f"  Original DMS score range: [{df['DMS_score'].min():.3f}, {df['DMS_score'].max():.3f}]")
+
+# Normalize fitness if requested
+if NORMALIZE_FITNESS:
+    min_fitness = df['DMS_score'].min()
+    df['DMS_score'] = df['DMS_score'] - min_fitness
+    print(f"  Normalized fitness range: [{df['DMS_score'].min():.3f}, {df['DMS_score'].max():.3f}]")
+
+print(f"  Avg sequence length: {df['mutated_sequence'].str.len().mean():.0f} aa")
+```
+
+## Generate ESM-2 Embeddings
+
+```{python}
+import esm
+
+print("Loading ESM-2 model (esm2_t33_650M_UR50D)...")
+print("Note: First run will download ~2GB model file\n")
+
+model, alphabet = esm.pretrained.esm2_t33_650M_UR50D()
+batch_converter = alphabet.get_batch_converter()
+model.eval()
+model = model.to(device)
+
+# Generate embeddings in batches
+embeddings_list = []
+batch_size = 8
+sequences = df['mutated_sequence'].tolist()
+variant_ids = df['mutant'].tolist() if 'mutant' in df.columns else [f"variant_{i}" for i in range(len(df))]
+
+for i in tqdm(range(0, len(sequences), batch_size), desc="Generating embeddings"):
+    batch_seqs = sequences[i:i+batch_size]
+    batch_ids = variant_ids[i:i+batch_size]
+
+    # Prepare and process batch
+    batch_data = [(id_, seq) for id_, seq in zip(batch_ids, batch_seqs)]
+    batch_labels, batch_strs, batch_tokens = batch_converter(batch_data)
+    batch_tokens = batch_tokens.to(device)
+
+    with torch.no_grad():
+        results = model(batch_tokens, repr_layers=[33], return_contacts=False)
+
+    # Extract embeddings using mean pooling (excluding BOS/EOS tokens)
+    token_embeddings = results["representations"][33]
+    for j, seq_len in enumerate([len(seq) for seq in batch_seqs]):
+        seq_embedding = token_embeddings[j, 1:seq_len+1, :].mean(dim=0)
+        embeddings_list.append(seq_embedding.cpu().numpy())
+
+embeddings = np.array(embeddings_list)
+print(f"\n✓ Generated embeddings: {embeddings.shape}")
+```
+
+## PCA Dimensionality Reduction
+
+```{python}
+# 3D PCA for scatter plot
+pca_3d = PCA(n_components=3)
+pca_coords_3d = pca_3d.fit_transform(embeddings)
+
+# 2D PCA for surface and contour plots
+pca_2d = PCA(n_components=2)
+pca_coords_2d = pca_2d.fit_transform(embeddings)
+
+# Add to dataframe
+df['PC1_3d'] = pca_coords_3d[:, 0]
+df['PC2_3d'] = pca_coords_3d[:, 1]
+df['PC3_3d'] = pca_coords_3d[:, 2]
+df['PC1_2d'] = pca_coords_2d[:, 0]
+df['PC2_2d'] = pca_coords_2d[:, 1]
+
+print(f"✓ 3D PCA - Explained variance: {pca_3d.explained_variance_ratio_.sum()*100:.1f}%")
+print(f"  PC1: {pca_3d.explained_variance_ratio_[0]*100:.1f}%, "
+      f"PC2: {pca_3d.explained_variance_ratio_[1]*100:.1f}%, "
+      f"PC3: {pca_3d.explained_variance_ratio_[2]*100:.1f}%")
+
+print(f"\n✓ 2D PCA - Explained variance: {pca_2d.explained_variance_ratio_.sum()*100:.1f}%")
+print(f"  PC1: {pca_2d.explained_variance_ratio_[0]*100:.1f}%, "
+      f"PC2: {pca_2d.explained_variance_ratio_[1]*100:.1f}%")
+```
+
+## Interpolation Function
+
+```{python}
+def create_fitness_surface(df, grid_resolution=50, rbf_smooth=0.1, filter_size=2):
+    """
+    Create interpolated fitness surface using RBF interpolation.
+
+    Args:
+        df: DataFrame with PC1_2d, PC2_2d, DMS_score columns
+        grid_resolution: Grid size for surface
+        rbf_smooth: RBF smoothing parameter (higher = smoother)
+        filter_size: Uniform filter size for additional smoothing
+
+    Returns:
+        XI, YI, ZI: Meshgrid arrays for surface plot
+    """
+    # Create grid with padding
+    x_min, x_max = df['PC1_2d'].min(), df['PC1_2d'].max()
+    y_min, y_max = df['PC2_2d'].min(), df['PC2_2d'].max()
+    x_range, y_range = x_max - x_min, y_max - y_min
+
+    xi = np.linspace(x_min - 0.1*x_range, x_max + 0.1*x_range, grid_resolution)
+    yi = np.linspace(y_min - 0.1*y_range, y_max + 0.1*y_range, grid_resolution)
+    XI, YI = np.meshgrid(xi, yi)
+
+    # RBF interpolation
+    rbf = Rbf(df['PC1_2d'], df['PC2_2d'], df['DMS_score'],
+              function='multiquadric', smooth=rbf_smooth)
+    ZI = rbf(XI, YI)
+
+    # Mask: set points outside convex hull to 0
+    points = np.column_stack([df['PC1_2d'], df['PC2_2d']])
+    hull = ConvexHull(points)
+
+    from matplotlib.path import Path
+    hull_path = Path(points[hull.vertices])
+    grid_points = np.column_stack([XI.ravel(), YI.ravel()])
+    inside_hull = hull_path.contains_points(grid_points).reshape(XI.shape)
+    ZI[~inside_hull] = 0
+
+    # Apply smoothing filter
+    ZI = uniform_filter(ZI, size=filter_size, mode='constant')
+
+    return XI, YI, ZI
+```
+
+## Visualization 1: 3D Scatter Plot
+
+Shows individual protein variants as points in 3D PCA space, colored by fitness.
+
+```{python}
+# Create hover text with variant details
+hover_text = []
+for idx, row in df.iterrows():
+    variant_name = row['mutant'] if 'mutant' in df.columns else f"Variant {idx}"
+    text = f"<b>{variant_name}</b><br>"
+    text += f"Fitness: {row['DMS_score']:.3f}<br>"
+    text += f"PC1: {row['PC1_3d']:.2f} | PC2: {row['PC2_3d']:.2f} | PC3: {row['PC3_3d']:.2f}"
+    hover_text.append(text)
+
+# Create 3D scatter plot
+fig_scatter = go.Figure(data=[go.Scatter3d(
+    x=df['PC1_3d'],
+    y=df['PC2_3d'],
+    z=df['PC3_3d'],
+    mode='markers',
+    marker=dict(
+        size=4,
+        color=df['DMS_score'],
+        colorscale=COLOR_SCATTER,
+        showscale=True,
+        colorbar=dict(title="Fitness", thickness=20, len=0.7),
+        line=dict(width=0.5, color='white')
+    ),
+    text=hover_text,
+    hoverinfo='text'
+)])
+
+fig_scatter.update_layout(
+    title=f'Protein Fitness Landscape - 3D Scatter<br><sub>{len(df)} variants</sub>',
+    scene=dict(
+        xaxis_title=f'PC1 ({pca_3d.explained_variance_ratio_[0]*100:.1f}%)',
+        yaxis_title=f'PC2 ({pca_3d.explained_variance_ratio_[1]*100:.1f}%)',
+        zaxis_title=f'PC3 ({pca_3d.explained_variance_ratio_[2]*100:.1f}%)',
+        camera=dict(eye=dict(x=1.5, y=1.5, z=1.3))
+    ),
+    width=900,
+    height=700
+)
+
+fig_scatter.show()
+```
+
+## Visualization 2: 3D Surface Plot
+
+Shows fitness as a continuous interpolated surface over 2D sequence space.
+
+```{python}
+# Generate interpolated surface
+XI, YI, ZI = create_fitness_surface(df, GRID_RESOLUTION, RBF_SMOOTH, UNIFORM_FILTER_SIZE)
+
+# Create surface plot
+fig_surface = go.Figure(data=[go.Surface(
+    x=XI,
+    y=YI,
+    z=ZI,
+    colorscale=COLOR_SURFACE,
+    colorbar=dict(title="Fitness", thickness=20, len=0.7),
+    contours=dict(
+        z=dict(show=True, usecolormap=True, project=dict(z=True))
+    ),
+    hovertemplate='PC1: %{x:.2f}<br>PC2: %{y:.2f}<br>Fitness: %{z:.2f}<extra></extra>'
+)])
+
+fig_surface.update_layout(
+    title=f'Protein Fitness Landscape - 3D Surface<br><sub>RBF interpolation from {len(df)} variants</sub>',
+    scene=dict(
+        xaxis_title=f'PC1 ({pca_2d.explained_variance_ratio_[0]*100:.1f}%)',
+        yaxis_title=f'PC2 ({pca_2d.explained_variance_ratio_[1]*100:.1f}%)',
+        zaxis_title='Fitness Score',
+        camera=dict(eye=dict(x=1.7, y=1.7, z=1.3))
+    ),
+    width=900,
+    height=700
+)
+
+fig_surface.show()
+```
+
+## Visualization 3: 2D Contour Plot
+
+2D contour map with scatter points overlaid - easier to read than 3D surface.
+
+```{python}
+# Create figure with contour and scatter
+fig_contour = go.Figure()
+
+# Add filled contour (interpolated fitness landscape)
+fig_contour.add_trace(go.Contour(
+    x=XI[0, :],
+    y=YI[:, 0],
+    z=ZI,
+    colorscale=COLOR_CONTOUR,
+    colorbar=dict(title="Fitness", thickness=20, len=0.7),
+    opacity=0.7,  # Make colors less intensive
+    contours=dict(
+        coloring='heatmap',
+        showlabels=True,
+        labelfont=dict(size=10, color='white')
+    ),
+    line=dict(width=1, color='rgba(100, 100, 100, 0.4)'),  # Subtle gray contour lines
+    hovertemplate='PC1: %{x:.2f}<br>PC2: %{y:.2f}<br>Fitness: %{z:.2f}<extra></extra>',
+    name='Fitness Landscape'
+))
+
+# Add scatter points (actual measurements)
+fig_contour.add_trace(go.Scatter(
+    x=df['PC1_2d'],
+    y=df['PC2_2d'],
+    mode='markers',
+    marker=dict(
+        size=5,
+        color=df['DMS_score'],
+        colorscale=COLOR_CONTOUR,
+        showscale=False,
+        line=dict(width=0.5, color='white'),
+        opacity=0.8
+    ),
+    text=[f"<b>{row['mutant']}</b><br>Fitness: {row['DMS_score']:.3f}"
+          if 'mutant' in df.columns else f"Fitness: {row['DMS_score']:.3f}"
+          for _, row in df.iterrows()],
+    hoverinfo='text',
+    name='Measured Variants'
+))
+
+fig_contour.update_layout(
+    title=f'Protein Fitness Landscape - 2D Contour<br><sub>{len(df)} measured variants with interpolated landscape</sub>',
+    xaxis_title=f'PC1 ({pca_2d.explained_variance_ratio_[0]*100:.1f}%)',
+    yaxis_title=f'PC2 ({pca_2d.explained_variance_ratio_[1]*100:.1f}%)',
+    width=900,
+    height=700,
+    showlegend=True
+)
+
+fig_contour.show()
+```
+
+## Summary
+
+Three interactive visualizations are displayed above:
+
+1. **3D Scatter Plot**
+   - Individual variants as points in 3D PCA space
+   - Color = fitness score
+   - Best for exploring individual data points
+
+2. **3D Surface Plot**
+   - Interpolated fitness landscape over 2D PC space
+   - Shows fitness peaks and valleys in 3D
+   - Areas outside measured variants are masked to 0
+
+3. **2D Contour Plot**
+   - Contour map with scatter points overlaid
+   - Easier to read than 3D surface
+   - Shows both measured data and interpolated landscape
+
+All plots are interactive - you can rotate, zoom, and hover over points for detailed information.
